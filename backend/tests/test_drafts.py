@@ -55,6 +55,31 @@ def test_defaults_and_optional_subject(client):
     assert draft["length"] == "medium"
 
 
+def test_update_saved_draft_and_get(client):
+    original = {"subject": "Project timeline", "email_body": "Hello", "instructions": "Reply"}
+    created = client.post("/api/v1/drafts", json=original).json()
+    replacement = {
+        "subject": "Updated timeline",
+        "email_body": "Could you send the revised timeline?",
+        "instructions": "Ask for the next update.",
+        "tone": "friendly",
+        "length": "short",
+    }
+    updated = client.put(f"/api/v1/drafts/{created['id']}", json=replacement)
+    assert updated.status_code == 200
+    assert {key: updated.json()[key] for key in replacement} == replacement
+    assert updated.json()["id"] == created["id"]
+    assert updated.json()["created_at"] == created["created_at"]
+    assert client.get(f"/api/v1/drafts/{created['id']}").json() == updated.json()
+    assert client.put(f"/api/v1/drafts/{created['id']}", json={**replacement, "email_body": " "}).status_code == 422
+    assert client.get(f"/api/v1/drafts/{created['id']}").json() == updated.json()
+
+
+def test_update_unknown_draft(client):
+    payload = {"email_body": "Hello", "instructions": "Reply"}
+    assert client.put(f"/api/v1/drafts/{uuid4()}", json=payload).status_code == 404
+
+
 @pytest.mark.parametrize(
     "invalid_fields",
     [

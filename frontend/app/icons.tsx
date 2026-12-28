@@ -1,6 +1,6 @@
 type IconName =
   | "dashboard" | "mail" | "drafts" | "sparkles" | "copy" | "edit"
-  | "plus" | "save" | "chart" | "clock" | "check" | "list" | "reply";
+  | "plus" | "save" | "chart" | "clock" | "check" | "list" | "reply" | "chevron-down";
 
 export function Icon({ name, size = 20, className }: {
   name: IconName;
@@ -21,6 +21,7 @@ export function Icon({ name, size = 20, className }: {
     check: <path d="m4 12 5 5L20 6" />,
     list: <><path d="M8 6h13M8 12h13M8 18h13" /><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" /><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" /></>,
     reply: <><path d="M9 10H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-4" /><path d="m8 8 4-5 4 5M12 3v12" /></>,
+    "chevron-down": <path d="m6 9 6 6 6-6" />,
   };
 
   return <svg className={className} width={size} height={size} viewBox="0 0 24 24"

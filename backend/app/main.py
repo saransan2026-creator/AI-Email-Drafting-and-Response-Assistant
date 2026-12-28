@@ -77,6 +77,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_draft(draft_id: UUID, session: DatabaseSession) -> Draft:
         return get_draft_or_404(draft_id, session)
 
+    @application.put("/api/v1/drafts/{draft_id}", response_model=DraftRead)
+    def update_draft(draft_id: UUID, payload: DraftCreate, session: DatabaseSession) -> Draft:
+        draft = get_draft_or_404(draft_id, session)
+        for field, value in payload.model_dump().items():
+            setattr(draft, field, value)
+        session.commit()
+        return draft
+
     @application.get("/api/v1/drafts", response_model=DraftListRead)
     def list_drafts(
         session: DatabaseSession,

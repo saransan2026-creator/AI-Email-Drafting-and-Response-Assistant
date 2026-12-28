@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
-import { createDraft } from "./actions";
+import { createDraft, updateDraft } from "./actions";
 import { fieldLimits, lengths, tones } from "./draft-fields";
 import type { Draft, DraftInput, Generation } from "./draft-fields";
 import { generateDraft } from "./drafts/[draftId]/generation-action";
@@ -16,6 +16,7 @@ export function DraftForm({ initialDraft = null, initialGeneration = null, histo
 }) {
   const [draft, setDraft] = useState<Draft | null>(initialDraft);
   const [generation, setGeneration] = useState<Generation | null>(initialGeneration);
+  const [editing, setEditing] = useState(false);
   const [fields, setFields] = useState({
     subject: initialDraft?.subject ?? "",
     email_body: initialDraft?.email_body ?? "",
@@ -62,8 +63,40 @@ export function DraftForm({ initialDraft = null, initialGeneration = null, histo
     }
   }
 
+  async function saveChanges() {
+    if (!draft || requestInFlight.current) return;
+    requestInFlight.current = true;
+    setBusy("saving");
+    setError("");
+    setMessage("");
+    try {
+      const result = await updateDraft(draft.id, fields as DraftInput);
+      if (result.error || !result.draft) {
+        setError(result.error ?? "We couldn’t update your draft.");
+        return;
+      }
+      setDraft(result.draft);
+      setFields(draftFields(result.draft));
+      setEditing(false);
+      setMessage(generation ? "Draft updated. Regenerate to use your changes in a new reply." : "Draft updated.");
+    } catch {
+      setError("We couldn’t update your draft. Please try again.");
+    } finally {
+      requestInFlight.current = false;
+      setBusy(null);
+    }
+  }
+
+  function cancelEdit() {
+    if (!draft || requestInFlight.current) return;
+    setFields(draftFields(draft));
+    setEditing(false);
+    setError("");
+    setMessage("");
+  }
+
   async function generate() {
-    if (requestInFlight.current) return;
+    if (editing || requestInFlight.current) return;
     requestInFlight.current = true;
     setError("");
     setMessage("");
@@ -90,40 +123,50 @@ export function DraftForm({ initialDraft = null, initialGeneration = null, histo
     <div className="page-heading composer-heading">
       <h1 className="heading-with-icon"><Icon name={draft ? "drafts" : "mail"} size={27} />{draft ? "Saved draft" : "Write a reply"}</h1>
       <div className="composer-top-actions">
-        {draft ? <><span className="status-pill neutral">Saved</span><Link href="/" className="button secondary"><Icon name="plus" size={17} />New draft</Link></>
+        {draft ? <>
+          <span className="status-pill neutral">{editing ? "Editing" : "Saved"}</span>
+          {editing ? <>
+            <button className="button secondary" type="button" disabled={!!busy} onClick={cancelEdit}>Cancel</button>
+            <button className="button" type="button" disabled={!!busy} onClick={() => void saveChanges()}><Icon name="save" size={17} />{busy === "saving" ? "Saving…" : "Save changes"}</button>
+          </> : <>
+            <button className="button secondary" type="button" disabled={!!busy} onClick={() => { setEditing(true); setError(""); setMessage(""); }}><Icon name="edit" size={17} />Edit draft</button>
+            <Link href="/" className="button secondary"><Icon name="plus" size={17} />New draft</Link>
+          </>}
+        </>
           : <button className="button secondary" type="button" disabled={!!busy} onClick={() => void saveOnly()}><Icon name="save" size={17} />{busy === "saving" ? "Saving…" : "Save draft"}</button>}
       </div>
     </div>
-    <form className="reply-workspace" onSubmit={(event) => { event.preventDefault(); void generate(); }}>
+    <form className="reply-workspace" onSubmit={(event) => { event.preventDefault(); if (editing) void saveChanges(); else void generate(); }}>
       <div className="composer-subject">
         <label htmlFor="subject">Subject <span className="optional">Optional</span></label>
         <input id="subject" name="subject" placeholder="Meeting request" maxLength={fieldLimits.subject}
-          value={fields.subject} readOnly={!!draft} onChange={(event) => update("subject", event.target.value)} />
+          value={fields.subject} readOnly={!!draft && !editing} onChange={(event) => update("subject", event.target.value)} />
       </div>
       <div className="composer-columns">
         <section className="source-pane" aria-labelledby="incoming-heading">
           <h2 id="incoming-heading">Incoming email</h2>
           <label htmlFor="email_body" className="sr-only">Email body</label>
           <textarea id="email_body" name="email_body" placeholder="Paste the email you’re replying to…" rows={8}
-            required maxLength={fieldLimits.email_body} value={fields.email_body} readOnly={!!draft}
+            required maxLength={fieldLimits.email_body} value={fields.email_body} readOnly={!!draft && !editing}
             onChange={(event) => update("email_body", event.target.value)} />
           <div className="instructions-area">
             <label htmlFor="instructions">Reply instructions</label>
             <textarea id="instructions" name="instructions" placeholder="What should your reply say?" rows={3}
-              required maxLength={fieldLimits.instructions} value={fields.instructions} readOnly={!!draft}
+              required maxLength={fieldLimits.instructions} value={fields.instructions} readOnly={!!draft && !editing}
               onChange={(event) => update("instructions", event.target.value)} />
           </div>
-          {draft && <p className="field-hint">Email and preferences are saved. <Link href="/">Start a new draft</Link> to change them.</p>}
           <div className="preferences-toolbar">
-            <label htmlFor="tone">Tone <select id="tone" name="tone" value={fields.tone} disabled={!!draft}
-              onChange={(event) => update("tone", event.target.value)}>
-              {tones.map((tone) => <option key={tone} value={tone}>{titleCase(tone)}</option>)}
-            </select></label>
-            <label htmlFor="length">Length <select id="length" name="length" aria-label="Response length" value={fields.length} disabled={!!draft}
-              onChange={(event) => update("length", event.target.value)}>
-              {lengths.map((length) => <option key={length} value={length}>{titleCase(length)}</option>)}
-            </select></label>
-            <button className="button generate-button" type="submit" disabled={!!busy}>
+            <div className="preference-control tone-control"><label htmlFor="tone">Tone</label><span className="select-wrap">
+              <select id="tone" name="tone" value={fields.tone} disabled={!!draft && !editing}
+                onChange={(event) => update("tone", event.target.value)}>
+                {tones.map((tone) => <option key={tone} value={tone}>{titleCase(tone)}</option>)}
+              </select><Icon name="chevron-down" size={16} /></span></div>
+            <div className="preference-control length-control"><label htmlFor="length">Length</label><span className="select-wrap">
+              <select id="length" name="length" aria-label="Response length" value={fields.length} disabled={!!draft && !editing}
+                onChange={(event) => update("length", event.target.value)}>
+                {lengths.map((length) => <option key={length} value={length}>{titleCase(length)}</option>)}
+              </select><Icon name="chevron-down" size={16} /></span></div>
+            <button className="button generate-button" type="submit" disabled={!!busy || editing}>
               <Icon name="sparkles" size={17} />
               {busy === "saving" ? "Saving…" : busy === "generating" ? "Generating…" : error ? "Try again" : generation ? "Regenerate" : "Generate reply"}
             </button>
@@ -169,4 +212,14 @@ function ReplySkeleton({ phase }: { phase: "saving" | "generating" }) {
 
 function titleCase(value: string) {
   return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function draftFields(draft: Draft) {
+  return {
+    subject: draft.subject ?? "",
+    email_body: draft.email_body,
+    instructions: draft.instructions,
+    tone: draft.tone,
+    length: draft.length,
+  };
 }

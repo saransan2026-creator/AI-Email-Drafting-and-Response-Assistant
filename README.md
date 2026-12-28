@@ -109,7 +109,7 @@ npm ci
 npm run dev
 ```
 
-Open [localhost:3000](http://localhost:3000). Use **Write reply** to enter an email and preferences, then select **Generate reply**. The app saves the draft first and generates a reply in the same workspace. **Save draft** stores it without generating. Both actions give the draft its own URL, which loads from the backend after refresh. For a backend on a different address, copy `frontend/.env.example` to `frontend/.env.local` and set `BACKEND_URL`.
+Open [localhost:3000](http://localhost:3000). Use **Write reply** to enter an email and preferences, then select **Generate reply**. The app saves the draft first and generates a reply in the same workspace. **Save draft** stores it without generating. Both actions give the draft its own URL, which loads from the backend after refresh. On a saved draft, select **Edit draft**, change the email or preferences, and select **Save changes**. Regenerate the reply if you want it to reflect those changes. For a backend on a different address, copy `frontend/.env.example` to `frontend/.env.local` and set `BACKEND_URL`.
 
 The sidebar opens the **Dashboard**, **Write reply**, and **Drafts** pages. The dashboard shows actual PostgreSQL counts, provider usage, date-filtered trends, and recent activity. Open a pending draft to generate its reply. You can edit the generated subject and body, save changes, or copy the reply. Generations and edits load again after refresh. If the provider fails or the response is invalid, the app shows an error and leaves earlier generations intact.
 

@@ -23,10 +23,21 @@ test("saves a draft and retrieves it after refresh and from a fresh session", as
   await expect(page.getByLabel("Tone")).toHaveValue("friendly");
   await expect(page.getByLabel("Response length")).toHaveValue("short");
 
+  await page.getByRole("button", { name: "Edit draft" }).click();
+  await page.getByLabel("Subject").fill(`${subject} updated`);
+  await page.getByLabel("Reply instructions").fill("Ask for the revised timeline.");
+  await page.getByLabel("Response length").selectOption("medium");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Draft updated.")).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel("Subject")).toHaveValue(`${subject} updated`);
+  await expect(page.getByLabel("Reply instructions")).toHaveValue("Ask for the revised timeline.");
+  await expect(page.getByLabel("Response length")).toHaveValue("medium");
+
   const freshPage = await browser.newPage();
   try {
     await freshPage.goto(page.url());
-    await expect(freshPage.getByLabel("Subject")).toHaveValue(subject);
+    await expect(freshPage.getByLabel("Subject")).toHaveValue(`${subject} updated`);
   } finally {
     await freshPage.close();
   }
@@ -34,7 +45,7 @@ test("saves a draft and retrieves it after refresh and from a fresh session", as
   await page.goto("/dashboard");
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Recent drafts" })).toBeVisible();
-  await expect(page.getByRole("link", { name: subject })).toBeVisible();
+  await expect(page.getByRole("link", { name: `${subject} updated` })).toBeVisible();
 });
 
 test("keeps form entries when instructions are blank", async ({ page }) => {
