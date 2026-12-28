@@ -44,3 +44,72 @@ class DraftRead(DraftCreate):
 
     id: UUID
     created_at: datetime
+
+
+class GeneratedReply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject: Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)] | None
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)]
+    warnings: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]]
+
+
+class GenerationRead(GeneratedReply):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    draft_id: UUID
+    model_name: str
+    provider: str | None
+    created_at: datetime
+    edited_subject: str | None
+    edited_body: str | None
+
+
+class GenerationEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject: Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)] | None
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)]
+
+
+class DraftListItem(BaseModel):
+    id: UUID
+    subject: str | None
+    created_at: datetime
+    status: str
+
+
+class DraftListRead(BaseModel):
+    items: list[DraftListItem]
+    total: int
+
+
+class RecentReply(BaseModel):
+    id: UUID
+    draft_id: UUID
+    subject: str | None
+    provider: str
+    status: str
+    created_at: datetime
+
+
+class TrendPoint(BaseModel):
+    date: str
+    count: int
+
+
+class DashboardRead(BaseModel):
+    total_emails: int
+    total_replies: int
+    successful_generations: int
+    failed_generations: int
+    pending_drafts: int
+    completed_drafts: int
+    today_replies: int
+    provider_usage: dict[str, int]
+    trend: list[TrendPoint]
+    recent_drafts: list[DraftListItem]
+    recent_replies: list[RecentReply]
+    trend_from: str
+    trend_to: str

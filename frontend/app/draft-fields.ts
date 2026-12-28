@@ -12,3 +12,16 @@ export type DraftInput = {
 };
 
 export type Draft = DraftInput & { id: string; created_at: string };
+
+export type Generation = {
+  id: string;
+  draft_id: string;
+  subject: string | null;
+  body: string;
+  edited_subject: string | null;
+  edited_body: string | null;
+  warnings: string[];
+  model_name: string;
+  provider: string | null;
+  created_at: string;
+};

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import { Sidebar } from "./sidebar";
 import "./styles.css";
 
 export const metadata: Metadata = {
@@ -11,15 +11,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     <html lang="en">
       <body>
-        <header className="site-header">
-          <nav className="header-inner" aria-label="Main navigation">
-            <Link href="/" className="brand">
-              <span className="brand-icon" aria-hidden="true">✉</span>
-              Email Drafting Assistant
-            </Link>
-          </nav>
-        </header>
-        <main className="workspace">{children}</main>
+        <div className="app-shell"><Sidebar /><main className="workspace">{children}</main></div>
       </body>
     </html>
   );

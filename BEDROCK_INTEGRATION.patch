@@ -1,0 +1,521 @@
+diff --git a/README.md b/README.md
+index 831f3ba..055fe77 100644
+--- a/README.md
++++ b/README.md
+@@ -31,6 +31,21 @@ ollama pull gemma3:4b
+ 
+ Set `AI_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://127.0.0.1:11434`, and `OLLAMA_MODEL=gemma3:4b` in `backend/.env`. These settings are already in the local file. Restart FastAPI after editing it. Ollama runs on the same computer as the backend. For OpenAI instead, set `AI_PROVIDER=openai`, `OPENAI_API_KEY`, and optionally `OPENAI_MODEL`. Apply the latest migration with `uv run alembic upgrade head` when updating an existing database.
+ 
++### Optional AWS Bedrock provider
++
++The backend defaults to Ollama. Set `USE_AWS_BEDROCK=true` in `backend/.env` to use Bedrock for a click on **Generate reply**. Set it to `false` to use Ollama. When the flag is absent, Ollama is the default, while an explicitly configured legacy `AI_PROVIDER=openai` still selects OpenAI. There is no automatic fallback or automatic retry of a Bedrock invocation.
++
++Before selecting Bedrock, check your AWS account plan and remaining credits, the model's availability in your Region, and its current price in the [Bedrock pricing page](https://aws.amazon.com/bedrock/pricing/). Bedrock calls are metered even when eligible credits cover them. The AWS identity needs `bedrock:InvokeModel` permission. Start with an AWS profile for local development or an IAM role when deployed.
++
++```env
++USE_AWS_BEDROCK=true
++AWS_REGION=us-east-1
++BEDROCK_MODEL_ID=amazon.nova-micro-v1:0
++AWS_PROFILE=email-assistant
++```
++
++Alternatively, set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in `backend/.env`, plus `AWS_SESSION_TOKEN` for temporary credentials. Never put AWS credentials in the frontend. Restart FastAPI after changing `.env`. The model ID can be changed there without code changes. To stop Bedrock calls, set `USE_AWS_BEDROCK=false` and restart FastAPI.
++
+ Open the interactive API docs at [localhost:8000/docs](http://127.0.0.1:8000/docs). The current draft endpoints are for local development and have no authentication. Use sample emails.
+ 
+ | Endpoint | Result |
+diff --git a/backend/.env.example b/backend/.env.example
+index 0cc746f..2b723d5 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -4,8 +4,17 @@ DB_NAME=email_assistant
+ DB_USER=postgres
+ DB_PASSWORD=your-password
+ AI_PROVIDER=ollama
++USE_AWS_BEDROCK=false
+ OLLAMA_BASE_URL=http://127.0.0.1:11434
+ OLLAMA_MODEL=gemma3:4b
++# Set USE_AWS_BEDROCK=true only after checking account credits and model access.
++AWS_REGION=us-east-1
++BEDROCK_MODEL_ID=amazon.nova-micro-v1:0
++# Use an AWS profile, or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
++# AWS_PROFILE=email-assistant
++# AWS_ACCESS_KEY_ID=
++# AWS_SECRET_ACCESS_KEY=
++# AWS_SESSION_TOKEN=
+ # To use OpenAI instead, set AI_PROVIDER=openai and supply these values.
+ # OPENAI_API_KEY=
+ # OPENAI_MODEL=gpt-4.1-mini
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 86b6830..3829fbb 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -16,9 +16,16 @@ class Settings(BaseSettings):
+     db_password: SecretStr | None = None
+     openai_api_key: SecretStr | None = None
+     openai_model: str = "gpt-4.1-mini"
+-    ai_provider: Literal["openai", "ollama"] = "openai"
++    ai_provider: Literal["openai", "ollama"] = "ollama"
+     ollama_base_url: str = "http://127.0.0.1:11434"
+     ollama_model: str = "gemma3:4b"
++    use_aws_bedrock: bool | None = None
++    aws_region: str = "us-east-1"
++    bedrock_model_id: str = "amazon.nova-micro-v1:0"
++    aws_profile: str | None = None
++    aws_access_key_id: str | None = None
++    aws_secret_access_key: SecretStr | None = None
++    aws_session_token: SecretStr | None = None
+ 
+     @model_validator(mode="after")
+     def require_connection(self) -> "Settings":
+diff --git a/backend/app/generation.py b/backend/app/generation.py
+index b1f7ebb..fe4f4a7 100644
+--- a/backend/app/generation.py
++++ b/backend/app/generation.py
+@@ -1,9 +1,13 @@
+ import json
+ import re
+ 
++import boto3
+ import httpx
++from botocore.config import Config
++from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, PartialCredentialsError, ProfileNotFound
+ from pydantic import ValidationError
+ 
++from app.config import Settings
+ from app.models import Draft
+ from app.schemas import GeneratedReply
+ 
+@@ -106,3 +110,48 @@ def generate_ollama_reply(draft: Draft, base_url: str, model: str) -> GeneratedR
+         raise GenerationError("Ollama did not return a valid reply.") from error
+ 
+     return validate_reply(raw, source)
++
++
++def generate_bedrock_reply(draft: Draft, settings: Settings) -> GeneratedReply:
++    source = reply_source(draft)
++    session_options: dict[str, str] = {"region_name": settings.aws_region}
++    if bool(settings.aws_access_key_id) != bool(settings.aws_secret_access_key):
++        raise GenerationError("Set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the backend settings.", 503)
++    if settings.aws_access_key_id and settings.aws_secret_access_key:
++        session_options["aws_access_key_id"] = settings.aws_access_key_id
++        session_options["aws_secret_access_key"] = settings.aws_secret_access_key.get_secret_value()
++        if settings.aws_session_token:
++            session_options["aws_session_token"] = settings.aws_session_token.get_secret_value()
++    elif settings.aws_profile:
++        session_options["profile_name"] = settings.aws_profile
++
++    try:
++        session = boto3.Session(**session_options)
++        client = session.client(
++            "bedrock-runtime",
++            config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}),
++        )
++        response = client.converse(
++            modelId=settings.bedrock_model_id,
++            system=[{"text": reply_instructions()}],
++            messages=[{"role": "user", "content": [{"text": source}]}],
++            inferenceConfig={"maxTokens": 700, "temperature": 0.2},
++        )
++        raw = "".join(block["text"] for block in response["output"]["message"]["content"] if "text" in block)
++    except (NoCredentialsError, PartialCredentialsError, ProfileNotFound) as error:
++        raise GenerationError("AWS credentials are unavailable. Check the backend AWS settings.", 503) from error
++    except ClientError as error:
++        error_code = error.response.get("Error", {}).get("Code")
++        if error_code in {"AccessDeniedException", "UnrecognizedClientException", "ExpiredTokenException", "InvalidClientTokenId", "SignatureDoesNotMatch"}:
++            raise GenerationError("Bedrock access was denied. Check IAM permissions and model access.", 503) from error
++        if error_code in {"ResourceNotFoundException", "ValidationException"}:
++            raise GenerationError("Bedrock rejected the request. Check the model ID, Region, and request settings.", 503) from error
++        if error_code in {"ThrottlingException", "ServiceQuotaExceededException"}:
++            raise GenerationError("Bedrock request limit reached. Try again later.", 429) from error
++        raise GenerationError("Bedrock could not generate a reply. Try again later.") from error
++    except BotoCoreError as error:
++        raise GenerationError("Could not reach Bedrock. Check AWS connectivity and Region.", 503) from error
++    except (KeyError, TypeError) as error:
++        raise GenerationError("Bedrock returned an incomplete reply.") from error
++
++    return validate_reply(raw, source)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index fbb3e9c..091d2f9 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
+ from sqlalchemy.orm import Session, sessionmaker
+ 
+ from app.config import Settings
+-from app.generation import GenerationError, generate_ollama_reply, generate_reply
++from app.generation import GenerationError, generate_bedrock_reply, generate_ollama_reply, generate_reply
+ from app.models import Draft, Generation
+ from app.schemas import DraftCreate, DraftRead, GenerationEdit, GenerationRead
+ 
+@@ -70,7 +70,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
+         draft = get_draft_or_404(draft_id, session)
+         config = settings if settings is not None else Settings()
+         try:
+-            if config.ai_provider == "ollama":
++            if config.use_aws_bedrock is True:
++                reply = generate_bedrock_reply(draft, config)
++                model_name = config.bedrock_model_id
++            elif config.use_aws_bedrock is False or config.ai_provider == "ollama":
+                 reply = generate_ollama_reply(draft, config.ollama_base_url, config.ollama_model)
+                 model_name = config.ollama_model
+             else:
+diff --git a/backend/pyproject.toml b/backend/pyproject.toml
+index a3e7974..79a884b 100644
+--- a/backend/pyproject.toml
++++ b/backend/pyproject.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ requires-python = ">=3.12"
+ dependencies = [
+     "alembic>=1.14,<2",
++    "boto3>=1.35,<2",
+     "fastapi>=0.115,<1",
+     "httpx>=0.28,<1",
+     "psycopg[binary]>=3.2,<4",
+diff --git a/backend/uv.lock b/backend/uv.lock
+index f0e7b1b..1eb4542 100644
+--- a/backend/uv.lock
++++ b/backend/uv.lock
+@@ -47,6 +47,34 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
+ ]
+ 
++[[package]]
++name = "boto3"
++version = "1.45.8"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "botocore" },
++    { name = "jmespath" },
++    { name = "s3transfer" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/c3/d0/c29821a6eef35c87803e4932df3d7f10865933a15b3abdf1ff1d5aa80209/boto3-1.45.8.tar.gz", hash = "sha256:0e86307c47e7306b8625554d3c611e5a13024864c7bca670dd25211f20977b22", size = 113996, upload-time = "2026-12-23T20:24:36.05Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/59/da/6d31c04e98e91797e29415fd1379e68b83f9c2d38ad26ed633af84658507/boto3-1.45.8-py3-none-any.whl", hash = "sha256:a431015e3ceb770c82c8742c43ab0371045576f36931ed9701698602d20dd974", size = 140982, upload-time = "2026-12-23T20:24:34.588Z" },
++]
++
++[[package]]
++name = "botocore"
++version = "1.45.8"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "jmespath" },
++    { name = "python-dateutil" },
++    { name = "urllib3" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/01/7a/5d948bf99a02c7a0a0642b8d57c797dbf356c14e5621cba81e66f1b141df/botocore-1.45.8.tar.gz", hash = "sha256:af24fc2f48b7219ebf327d277c0f1be9bced28151f8a3635e98a5c3c8f4f48b6", size = 18059106, upload-time = "2026-12-23T20:24:31.463Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/c1/dd/3afb304bf07b478ba4a4219b28214516d63ff5890e8148945a262a397391/botocore-1.45.8-py3-none-any.whl", hash = "sha256:5f17347946d1d13293c2ffba1b8c3ea614adf7a1e55f15190db1325527f05464", size = 17748074, upload-time = "2026-12-23T20:24:28.874Z" },
++]
++
+ [[package]]
+ name = "certifi"
+ version = "2026.11.20"
+@@ -80,6 +108,7 @@ version = "0.1.0"
+ source = { virtual = "." }
+ dependencies = [
+     { name = "alembic" },
++    { name = "boto3" },
+     { name = "fastapi" },
+     { name = "httpx" },
+     { name = "psycopg", extra = ["binary"] },
+@@ -96,6 +125,7 @@ dev = [
+ [package.metadata]
+ requires-dist = [
+     { name = "alembic", specifier = ">=1.14,<2" },
++    { name = "boto3", specifier = ">=1.35,<2" },
+     { name = "fastapi", specifier = ">=0.115,<1" },
+     { name = "httpx", specifier = ">=0.28,<1" },
+     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
+@@ -235,6 +265,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
+ ]
+ 
++[[package]]
++name = "jmespath"
++version = "1.1.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/d3/59/322338183ecda247fb5d1763a6cbe46eff7222eaeebafd9fa65d4bf5cb11/jmespath-1.1.0.tar.gz", hash = "sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d", size = 27377, upload-time = "2026-01-22T16:35:26.279Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl", hash = "sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64", size = 20419, upload-time = "2026-01-22T16:35:24.919Z" },
++]
++
+ [[package]]
+ name = "mako"
+ version = "1.4.3"
+@@ -623,6 +662,18 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
+ ]
+ 
++[[package]]
++name = "python-dateutil"
++version = "4.0.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "tzdata" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/18/39/b3927f3616f6223832f9b760e4208e8a7c7e1dea2b4d9ad7d32a5d214c3a/python_dateutil-4.0.0.tar.gz", hash = "sha256:d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06", size = 250419, upload-time = "2026-11-01T07:02:42.426Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl", hash = "sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c", size = 92853, upload-time = "2026-11-01T07:02:40.797Z" },
++]
++
+ [[package]]
+ name = "python-dotenv"
+ version = "1.2.5"
+@@ -632,6 +683,18 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/d8/a4/fcf237989bf55cbec89815d0520bc804748ff216537b905b8bc1efa902b6/python_dotenv-1.2.5-py3-none-any.whl", hash = "sha256:073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300", size = 25450, upload-time = "2026-12-26T03:55:11.797Z" },
+ ]
+ 
++[[package]]
++name = "s3transfer"
++version = "0.19.5"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "botocore" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/47/f9/03a60ad391a66115dd45ffc4b34195d472db5722918aef9e097714fa05e4/s3transfer-0.19.5.tar.gz", hash = "sha256:7678443a7355e24cf8ccd23626211aa95080518465c5a89e8b2e74e3989e40bb", size = 182808, upload-time = "2026-12-21T20:15:55.779Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/00/a2/a963e6be366a7252a6a503a6871f6e10d0838ac305ae6371b056dfb487a8/s3transfer-0.19.5-py3-none-any.whl", hash = "sha256:0b4f8516a5dda809eba31d0838da0222a267363f9d7666fb7f8e03aeed69790f", size = 97181, upload-time = "2026-12-21T20:15:54.745Z" },
++]
++
+ [[package]]
+ name = "sqlalchemy"
+ version = "2.0.59"
+@@ -716,6 +779,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl", hash = "sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec", size = 348210, upload-time = "2026-10-28T09:57:07.276Z" },
+ ]
+ 
++[[package]]
++name = "urllib3"
++version = "2.8.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/d4/a4/bbf89623456fed491a6620fb1983795ae40d3bdd29baa3816895f4047240/urllib3-2.8.1.tar.gz", hash = "sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95", size = 538743, upload-time = "2026-12-15T06:58:42.355Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl", hash = "sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435", size = 137362, upload-time = "2026-12-15T06:58:41.065Z" },
++]
++
+ [[package]]
+ name = "uvicorn"
+ version = "0.58.0"
+diff --git a/backend/tests/test_generations.py b/backend/tests/test_generations.py
+index 318a8e9..03a465e 100644
+--- a/backend/tests/test_generations.py
++++ b/backend/tests/test_generations.py
+@@ -97,3 +97,73 @@ def test_ollama_generation_without_openai_key(client, monkeypatch):
+         response = local_client.post(f"/api/v1/drafts/{draft_id}/generate")
+     assert response.status_code == 201
+     assert response.json()["model_name"] == "gemma3:4b"
++
++
++@pytest.mark.parametrize("flag", [False, None])
++def test_ollama_remains_default_and_never_calls_bedrock(client, monkeypatch, flag):
++    draft_id = new_draft(client)
++    app = create_app(Settings(
++        database_url=os.environ["TEST_DATABASE_URL"],
++        ai_provider="openai" if flag is False else "ollama",
++        use_aws_bedrock=flag,
++    ))
++
++    def fake_ollama(*args):
++        return GeneratedReply(subject="Re: Meeting request", body="What time works on Thursday?", warnings=[])
++
++    def forbidden_bedrock(*args):
++        pytest.fail("Bedrock must not be called when the flag is disabled")
++
++    monkeypatch.setattr("app.main.generate_ollama_reply", fake_ollama)
++    monkeypatch.setattr("app.main.generate_bedrock_reply", forbidden_bedrock)
++    with TestClient(app) as local_client:
++        response = local_client.post(f"/api/v1/drafts/{draft_id}/generate")
++    assert response.status_code == 201
++    assert response.json()["model_name"] == "gemma3:4b"
++
++
++def test_bedrock_flag_uses_only_bedrock(client, monkeypatch):
++    draft_id = new_draft(client)
++    app = create_app(Settings(
++        database_url=os.environ["TEST_DATABASE_URL"],
++        ai_provider="ollama",
++        use_aws_bedrock=True,
++        aws_region="us-east-1",
++        bedrock_model_id="amazon.nova-micro-v1:0",
++    ))
++
++    def fake_bedrock(draft, config):
++        assert draft.id.hex == draft_id.replace("-", "")
++        assert config.aws_region == "us-east-1"
++        return GeneratedReply(subject="Re: Meeting request", body="What time works on Thursday?", warnings=[])
++
++    def forbidden_ollama(*args):
++        pytest.fail("Ollama must not be called when Bedrock is selected")
++
++    monkeypatch.setattr("app.main.generate_bedrock_reply", fake_bedrock)
++    monkeypatch.setattr("app.main.generate_ollama_reply", forbidden_ollama)
++    with TestClient(app) as bedrock_client:
++        response = bedrock_client.post(f"/api/v1/drafts/{draft_id}/generate")
++        history = bedrock_client.get(f"/api/v1/drafts/{draft_id}/generations")
++    assert response.status_code == 201
++    assert response.json()["model_name"] == "amazon.nova-micro-v1:0"
++    assert response.json() in history.json()
++
++
++def test_bedrock_failure_never_falls_back_or_saves(client, monkeypatch):
++    draft_id = new_draft(client)
++    app = create_app(Settings(database_url=os.environ["TEST_DATABASE_URL"], use_aws_bedrock=True))
++
++    def fail_bedrock(*args):
++        raise GenerationError("Bedrock request limit reached. Try again later.", 429)
++
++    def forbidden_ollama(*args):
++        pytest.fail("Bedrock failure must not trigger an Ollama call")
++
++    monkeypatch.setattr("app.main.generate_bedrock_reply", fail_bedrock)
++    monkeypatch.setattr("app.main.generate_ollama_reply", forbidden_ollama)
++    with TestClient(app) as bedrock_client:
++        response = bedrock_client.post(f"/api/v1/drafts/{draft_id}/generate")
++        history = bedrock_client.get(f"/api/v1/drafts/{draft_id}/generations")
++    assert response.status_code == 429
++    assert history.json() == []
+diff --git a/frontend/app/drafts/[draftId]/generation-action.ts b/frontend/app/drafts/[draftId]/generation-action.ts
+index ac0cc53..7e8f279 100644
+--- a/frontend/app/drafts/[draftId]/generation-action.ts
++++ b/frontend/app/drafts/[draftId]/generation-action.ts
+@@ -6,7 +6,7 @@ export async function generateDraft(draftId: string): Promise<{ error?: string }
+   try {
+     const response = await draftRequest(`/${draftId}/generate`, { method: "POST", signal: AbortSignal.timeout(150_000) });
+     if (response.ok) return {};
+-    if ([502, 503, 504].includes(response.status)) {
++    if ([429, 502, 503, 504].includes(response.status)) {
+       const result = await response.json().catch(() => null);
+       return { error: result?.detail || "The reply could not be generated. Please try again." };
+     }
+diff --git a/backend/tests/test_bedrock_provider.py b/backend/tests/test_bedrock_provider.py
+new file mode 100644
+index 0000000..2563698
+--- /dev/null
++++ b/backend/tests/test_bedrock_provider.py
+@@ -0,0 +1,125 @@
++import json
++
++import pytest
++from botocore.exceptions import ClientError, NoCredentialsError
++
++from app.config import Settings
++from app.generation import GenerationError, generate_bedrock_reply
++from app.models import Draft
++from app.schemas import Length, Tone
++
++
++def draft():
++    return Draft(
++        subject="Meeting request",
++        email_body="Can we meet Thursday?",
++        instructions="Ask for a time.",
++        tone=Tone.PROFESSIONAL,
++        length=Length.SHORT,
++    )
++
++
++def settings(**overrides):
++    return Settings(database_url="postgresql+psycopg://localhost/test", use_aws_bedrock=True, **overrides)
++
++
++def test_default_provider_is_ollama_without_flag():
++    config = Settings(database_url="postgresql+psycopg://localhost/test", _env_file=None)
++    assert config.use_aws_bedrock is None
++    assert config.ai_provider == "ollama"
++
++
++def test_bedrock_uses_configured_region_model_credentials_and_shared_validation(monkeypatch):
++    reply = {"subject": "Re: Meeting request", "body": "What time works on Thursday?", "warnings": []}
++
++    class FakeClient:
++        def converse(self, **kwargs):
++            assert kwargs["modelId"] == "amazon.nova-micro-v1:0"
++            assert kwargs["inferenceConfig"]["maxTokens"] == 700
++            assert "Can we meet Thursday?" in kwargs["messages"][0]["content"][0]["text"]
++            return {"output": {"message": {"content": [{"text": json.dumps(reply)}]}}}
++
++    class FakeSession:
++        def __init__(self, **kwargs):
++            assert kwargs["region_name"] == "us-east-1"
++            assert kwargs["aws_access_key_id"] == "test-access"
++            assert kwargs["aws_secret_access_key"] == "test-secret"
++
++        def client(self, service, config):
++            assert service == "bedrock-runtime"
++            assert config.retries["total_max_attempts"] == 1
++            return FakeClient()
++
++    monkeypatch.setattr("app.generation.boto3.Session", FakeSession)
++    result = generate_bedrock_reply(draft(), settings(aws_access_key_id="test-access", aws_secret_access_key="test-secret"))
++    assert result.body == reply["body"]
++
++    reply["body"] = "Let's meet at 3:00 on Thursday."
++    with pytest.raises(GenerationError, match="number absent"):
++        generate_bedrock_reply(draft(), settings(aws_access_key_id="test-access", aws_secret_access_key="test-secret"))
++
++
++def test_profile_and_model_id_can_be_selected_in_settings(monkeypatch):
++    class FakeClient:
++        def converse(self, **kwargs):
++            assert kwargs["modelId"] == "amazon.nova-lite-v1:0"
++            return {"output": {"message": {"content": [{"text": json.dumps({
++                "subject": "Re: Meeting request",
++                "body": "What time works on Thursday?",
++                "warnings": [],
++            })}]}}}
++
++    class FakeSession:
++        def __init__(self, **kwargs):
++            assert kwargs["profile_name"] == "email-assistant"
++            assert kwargs["region_name"] == "us-east-1"
++            assert "aws_access_key_id" not in kwargs
++
++        def client(self, service, config):
++            return FakeClient()
++
++    monkeypatch.setattr("app.generation.boto3.Session", FakeSession)
++    result = generate_bedrock_reply(draft(), settings(aws_profile="email-assistant", bedrock_model_id="amazon.nova-lite-v1:0"))
++    assert result.body == "What time works on Thursday?"
++
++
++def test_partial_explicit_credentials_do_not_use_another_aws_identity(monkeypatch):
++    def unexpected_session(**kwargs):
++        raise AssertionError("AWS credential search must not start")
++
++    monkeypatch.setattr("app.generation.boto3.Session", unexpected_session)
++    with pytest.raises(GenerationError, match="Set both AWS_ACCESS_KEY_ID") as raised:
++        generate_bedrock_reply(draft(), settings(aws_access_key_id="test-access"))
++    assert raised.value.status_code == 503
++
++
++@pytest.mark.parametrize(
++    ("failure", "status"),
++    [
++        (NoCredentialsError(), 503),
++        (ClientError({"Error": {"Code": "AccessDeniedException", "Message": "secret"}}, "Converse"), 503),
++        (ClientError({"Error": {"Code": "ThrottlingException", "Message": "secret"}}, "Converse"), 429),
++    ],
++)
++def test_bedrock_failures_are_safe_and_do_not_retry(monkeypatch, failure, status):
++    calls = 0
++
++    class FakeClient:
++        def converse(self, **kwargs):
++            nonlocal calls
++            calls += 1
++            raise failure
++
++    class FakeSession:
++        def __init__(self, **kwargs):
++            pass
++
++        def client(self, service, config):
++            return FakeClient()
++
++    monkeypatch.setattr("app.generation.boto3.Session", FakeSession)
++    with pytest.raises(GenerationError) as raised:
++        generate_bedrock_reply(draft(), settings())
++    assert raised.value.status_code == status
++    assert "secret" not in str(raised.value)
++    assert calls == 1

@@ -14,7 +14,7 @@ def application():
     database_url = os.environ.get("TEST_DATABASE_URL")
     if not database_url:
         pytest.fail("Set TEST_DATABASE_URL to a dedicated, migrated PostgreSQL test database.")
-    return create_app(Settings(database_url=database_url))
+    return create_app(Settings(database_url=database_url, _env_file=None))
 
 
 @pytest.fixture

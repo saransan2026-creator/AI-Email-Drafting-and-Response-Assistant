@@ -1,12 +1,17 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { draftRequest } from "../../backend";
-import type { Draft } from "../../draft-fields";
+import { DraftForm } from "../../draft-form";
+import type { Draft, Generation } from "../../draft-fields";
 
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
-export default async function SavedDraft({ params }: { params: Promise<{ draftId: string }> }) {
+export default async function SavedDraft({ params, searchParams }: {
+  params: Promise<{ draftId: string }>;
+  searchParams: Promise<{ generation?: string }>;
+}) {
   const { draftId } = await params;
+  const { generation: selectedGenerationId } = await searchParams;
   if (!uuid.test(draftId)) notFound();
 
   let draft: Draft | null = null;
@@ -29,31 +34,15 @@ export default async function SavedDraft({ params }: { params: Promise<{ draftId
     );
   }
 
-  return (
-    <>
-      <div className="page-heading saved-heading">
-        <div><h1>Saved draft</h1><p>You can return to this draft using its address.</p></div>
-        <Link href="/" className="button secondary">New draft</Link>
-      </div>
-      <article className="card saved-draft">
-        <section className="form-section" aria-labelledby="incoming-email">
-          <h2 id="incoming-email">Incoming email</h2>
-          <dl>
-            <dt>Subject</dt><dd>{draft.subject || "No subject"}</dd>
-            <dt>Email body</dt><dd className="saved-text">{draft.email_body}</dd>
-          </dl>
-        </section>
-        <section className="form-section" aria-labelledby="reply-preferences">
-          <h2 id="reply-preferences">Reply preferences</h2>
-          <dl>
-            <dt>Reply instructions</dt><dd className="saved-text">{draft.instructions}</dd>
-          </dl>
-          <dl className="field-grid">
-            <div><dt>Tone</dt><dd className="capitalize">{draft.tone}</dd></div>
-            <div><dt>Response length</dt><dd className="capitalize">{draft.length}</dd></div>
-          </dl>
-        </section>
-      </article>
-    </>
-  );
+  let generations: Generation[] = [];
+  let historyError = false;
+  try {
+    const generationResponse = await draftRequest(`/${draftId}/generations`);
+    if (generationResponse.ok) generations = await generationResponse.json();
+    else historyError = true;
+  } catch {
+    historyError = true;
+  }
+
+  return <DraftForm initialDraft={draft} initialGeneration={generations.find((item) => item.id === selectedGenerationId) ?? generations[0] ?? null} historyError={historyError} />;
 }
